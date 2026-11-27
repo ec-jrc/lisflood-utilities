@@ -61,8 +61,8 @@ class KiwisFilter:
         df = df.astype(str)
         df = df.replace('nan', '')
         # Translate status columns
-        df[f'{self.COL_STATION_DIARY_STATUS}_INTERNAL'] = df[self.COL_STATION_DIARY_STATUS].apply(self.__rewrite_column)
-        df[f'{self.COL_INACTIVE_HISTORIC}_INTERNAL'] = df[self.COL_INACTIVE_HISTORIC].apply(self.__rewrite_column)
+        df[f'{self.COL_STATION_DIARY_STATUS}_INTERNAL'] = self.get_status_codes(df[self.COL_STATION_DIARY_STATUS])
+        df[f'{self.COL_INACTIVE_HISTORIC}_INTERNAL'] = self.get_status_codes(df[self.COL_INACTIVE_HISTORIC])
         # Apply filtering rules but get all quality codes for the statistic
         df = df.loc[((df[f'{self.COL_QUALITY_CODE}'] == self.QUALITY_CODE_VALID) |
                      (df[f'{self.COL_QUALITY_CODE}'] == self.QUALITY_CODE_SUSPICIOUS) |
@@ -87,21 +87,14 @@ class KiwisFilter:
         # print only once when reading a file for the first time
         if force_print and self.cur_timestamp is not None:
             timestamp = self.cur_timestamp.strftime('%Y-%m-%d %H:%M:%S')
-            new_df = df.groupby([self.COL_PROVIDER_ID, self.COL_QUALITY_CODE]).size().reset_index(name='count')
-            # Transpose the quality codes
-            new_df[self.QUALITY_CODE_VALID] = new_df.apply(KiwisFilter.get_totals_by_quality_code, axis=1,
-                                                           column_quality_code=self.COL_QUALITY_CODE,
-                                                           quality_code=self.QUALITY_CODE_VALID)
-            new_df[self.QUALITY_CODE_SUSPICIOUS] = new_df.apply(KiwisFilter.get_totals_by_quality_code, axis=1,
-                                                                column_quality_code=self.COL_QUALITY_CODE,
-                                                                quality_code=self.QUALITY_CODE_SUSPICIOUS)
-            new_df[self.QUALITY_CODE_WRONG] = new_df.apply(KiwisFilter.get_totals_by_quality_code, axis=1,
-                                                           column_quality_code=self.COL_QUALITY_CODE,
-                                                           quality_code=self.QUALITY_CODE_WRONG)
-            new_df.drop(columns=[self.COL_QUALITY_CODE, 'count'], inplace=True)
-            new_df = new_df.groupby(self.COL_PROVIDER_ID)[[self.QUALITY_CODE_VALID,
-                                                           self.QUALITY_CODE_SUSPICIOUS,
-                                                           self.QUALITY_CODE_WRONG]].sum()
+            if len(df) == 0:
+                return
+            # Count per provider and quality code, transposing the quality codes into columns in one step
+            quality_codes = [self.QUALITY_CODE_VALID, self.QUALITY_CODE_SUSPICIOUS, self.QUALITY_CODE_WRONG]
+            new_df = (df.groupby([self.COL_PROVIDER_ID, self.COL_QUALITY_CODE]).size()
+                      .unstack(self.COL_QUALITY_CODE, fill_value=0)
+                      .reindex(columns=quality_codes, fill_value=0))
+            new_df.columns.name = None
             new_df.reset_index(inplace=True)
             for index, row in new_df.iterrows():
                 provider_id = row[self.COL_PROVIDER_ID]
@@ -161,9 +154,24 @@ class KiwisFilter:
         except:
             return 0
 
+    def get_status_codes(self, column: pd.Series) -> pd.Series:
+        """
+        Translate a whole status column. Each distinct value is translated only once
+        and the result is mapped to all the rows.
+        """
+        mapping = {value: self.translate_status_cell(value, self.cur_timestamp) for value in column.unique()}
+        return column.map(mapping)
+
     def __rewrite_column(self, cell_value: str) -> int:
+        return self.translate_status_cell(cell_value, self.cur_timestamp)
+
+    def translate_status_cell(self, cell_value: str, cur_timestamp: Optional[dt]) -> int:
+        """
+        Translate one status cell (<br> separated list of 'timestamp: status') into 1 (use) or 0 (do not use)
+        for the given timestamp.
+        """
         return_code = self.defaultReturn
-        to_eval_timestamp = self.cur_timestamp
+        to_eval_timestamp = cur_timestamp
         status_strings = None
         
         if cell_value:
@@ -270,6 +278,27 @@ class ObservationsKiwisFilter(KiwisFilter):
             nearby_points = tree.query_ball_point(location, radius_lon_degrees)
             return len(nearby_points) > 0
         return False
+
+    def get_neighbor_within_radius_mask(self, df: pd.DataFrame, tree: cKDTree, provider_id: int = 0,
+                                        radius: np.float32 = CLUSTER_COLLAPSE_RADIUS) -> pd.Series:
+        """
+        Vectorized version of has_neighbor_within_radius_from_other_providers.
+        Returns a boolean Series with the same index (and length) as df. Rows of other providers are False.
+        The tree is used as given (it is not filtered by provider). A single batched query is issued
+        for all the rows of the provider.
+        """
+        mask = (df[self.COL_PROVIDER_ID] == provider_id).to_numpy()
+        result = np.zeros(len(df), dtype=bool)
+        if mask.any():
+            subset = df.loc[mask, [self.COL_LON, self.COL_LAT]]
+            points = subset.to_numpy(dtype=np.float64)
+            # Same per-row arithmetic as the row-wise version (float32 cast of the latitude) to keep results bit for bit
+            radii = np.array([self.calculate_radius(lat=np.float32(lat), lon=np.float32(lon), radius_km=radius)[1]
+                              for lon, lat in points], dtype=np.float64)
+            if tree.n > 0:
+                neighbors = tree.query_ball_point(points, radii)
+                result[mask] = [len(n) > 0 for n in neighbors]
+        return pd.Series(result, index=df.index)
 
 
 class ProvidersKiwisFilter(KiwisFilter):
@@ -486,11 +515,85 @@ class DowgradedDailyTo6HourlyObservationsKiwisFilter(ObservationsKiwisFilter):
                 decumulated_value = cur_24h_value / self.num_6h_slots
         return decumulated_value
     
+    def get_decumulated_24h_values(self, df: pd.DataFrame, tree: cKDTree, stations_6h_df: pd.DataFrame,
+                                   provider_id: int = 0,
+                                   radius: np.float32 = ObservationsKiwisFilter.CLUSTER_COLLAPSE_RADIUS) -> pd.Series:
+        """
+        Vectorized version of get_decumulated_24h_value_for_missing_6h_values.
+        Returns a float Series with the same index (and length) as df. Rows of other providers and rows
+        without candidates keep their value. A single batched KD-tree query is issued for the provider rows.
+        stations_6h_df must have a 0..n-1 index equal to the positions used to build the tree.
+        Selection rules (same as the row-wise version):
+        - one candidate: used as is
+        - several candidates: highest slot count, then lowest difference >= 0, then lowest dataframe index;
+          if none has difference >= 0 the lowest index candidate is used
+        """
+        values = df[self.COL_VALUE].to_numpy(dtype=np.float64)
+        result = values.copy()
+        mask = (df[self.COL_PROVIDER_ID] == provider_id).to_numpy()
+        if not mask.any() or tree.n == 0 or len(stations_6h_df) == 0:
+            return pd.Series(result, index=df.index)
+        positions = np.flatnonzero(mask)
+        points = df.loc[mask, [self.COL_LON, self.COL_LAT]].to_numpy(dtype=np.float64)
+        radii = np.array([self.calculate_radius(lat=np.float32(lat), lon=np.float32(lon), radius_km=radius)[1]
+                          for lon, lat in points], dtype=np.float64)
+        neighbors = tree.query_ball_point(points, radii)
+        lengths = np.fromiter((len(n) for n in neighbors), dtype=np.int64, count=len(neighbors))
+        if lengths.sum() == 0:
+            return pd.Series(result, index=df.index)
+
+        sum_6h = stations_6h_df['sum_6h_values'].to_numpy(dtype=np.float64)
+        count_6h = stations_6h_df['count_6h_slots'].to_numpy()
+        n_rows = len(points)
+        row_pos = np.repeat(np.arange(n_rows), lengths)
+        cand = np.concatenate([np.asarray(n, dtype=np.int64) for n in neighbors if len(n) > 0])
+        sub_values = values[positions]
+
+        # First candidate in dataframe order (lowest index) per row, for rows with at least one candidate
+        order = np.lexsort((cand, row_pos))
+        row_pos_s = row_pos[order]
+        cand_s = cand[order]
+        first_mask = np.ones(len(row_pos_s), dtype=bool)
+        first_mask[1:] = row_pos_s[1:] != row_pos_s[:-1]
+        has_candidate = np.zeros(n_rows, dtype=bool)
+        chosen = np.zeros(n_rows, dtype=np.int64)
+        has_candidate[row_pos_s[first_mask]] = True
+        chosen[row_pos_s[first_mask]] = cand_s[first_mask]
+
+        # Rows with several candidates: pick the best candidate among those with diff >= 0
+        diff = sub_values[row_pos_s] - sum_6h[cand_s]
+        valid = (lengths[row_pos_s] > 1) & (diff >= 0)
+        if valid.any():
+            v_row = row_pos_s[valid]
+            v_cand = cand_s[valid]
+            v_diff = diff[valid]
+            v_count = count_6h[v_cand]
+            best_order = np.lexsort((v_cand, v_diff, -v_count.astype(np.float64), v_row))
+            v_row = v_row[best_order]
+            v_cand = v_cand[best_order]
+            best_mask = np.ones(len(v_row), dtype=bool)
+            best_mask[1:] = v_row[1:] != v_row[:-1]
+            chosen[v_row[best_mask]] = v_cand[best_mask]
+
+        sel = np.flatnonzero(has_candidate)
+        sel_sum = sum_6h[chosen[sel]]
+        sel_missing = self.num_6h_slots - count_6h[chosen[sel]]
+        sel_values = sub_values[sel]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            decumulated = np.where(sel_missing > 0,
+                                   (sel_values - sel_sum) / np.where(sel_missing > 0, sel_missing, 1),
+                                   sel_values / self.num_6h_slots)
+        result[positions[sel]] = decumulated
+        return pd.Series(result, index=df.index)
+
     def update_column_if_provider_stations_are_in_radius(self, df: pd.DataFrame, tree: cKDTree, column_to_update: str = 'has_neighbor_within_radius') -> pd.DataFrame:
         for provider_id in self.provider_radius:
             radius = self.provider_radius[provider_id]
-            df.loc[df[self.COL_PROVIDER_ID] == provider_id, column_to_update] = df.apply(self.has_neighbor_within_radius_from_other_providers,
-                                                                                         axis=1, tree=tree, provider_id=provider_id, radius=radius)
+            provider_mask = (df[self.COL_PROVIDER_ID] == provider_id).to_numpy()
+            if not provider_mask.any():
+                continue
+            has_neighbor = self.get_neighbor_within_radius_mask(df, tree=tree, provider_id=provider_id, radius=radius)
+            df.loc[provider_mask, column_to_update] = has_neighbor.to_numpy()[provider_mask]
         return df
 
     def filter(self, kiwis_files: List[Path], kiwis_timestamps: List[str], kiwis_data_frames: List[pd.DataFrame]) -> List[pd.DataFrame]:
@@ -557,10 +660,13 @@ class DowgradedDailyTo6HourlyObservationsKiwisFilter(ObservationsKiwisFilter):
         tree_missing_6h = cKDTree(missing_6h_slots_df[[self.COL_LON, self.COL_LAT]])
         for provider_id in self.provider_radius:
             radius = self.provider_radius[provider_id]
-            self.df_24h_with_neighbors.loc[self.df_24h_with_neighbors[self.COL_PROVIDER_ID] == provider_id,
-                                           self.COL_VALUE] = self.df_24h_with_neighbors.apply(self.get_decumulated_24h_value_for_missing_6h_values,
-                                                                                              axis=1, tree=tree_missing_6h, provider_id=provider_id,
-                                                                                              radius=radius, stations_6h_df=missing_6h_slots_df)
+            provider_mask = (self.df_24h_with_neighbors[self.COL_PROVIDER_ID] == provider_id).to_numpy()
+            if not provider_mask.any():
+                continue
+            decumulated_values = self.get_decumulated_24h_values(self.df_24h_with_neighbors, tree=tree_missing_6h,
+                                                                 stations_6h_df=missing_6h_slots_df,
+                                                                 provider_id=provider_id, radius=radius)
+            self.df_24h_with_neighbors.loc[provider_mask, self.COL_VALUE] = decumulated_values.to_numpy()[provider_mask]
         self.df_24h_with_neighbors = self.df_24h_with_neighbors.loc[self.df_24h_with_neighbors[self.COL_VALUE] >= 0.0]
 
         # Clean the dataframes of internal columns before merging them
