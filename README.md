@@ -398,6 +398,8 @@ Relative tolerance uses the second file as its reference, following NumPy's
 `abs(a - b) <= atol + rtol * abs(b)` rule. Earlier versions compared differences
 against zero, so `rtol` had no effect. Set `rtol=0.0` for an absolute-tolerance-only
 comparison.
+The large-difference threshold and reported maximum difference consider only
+values outside the configured tolerances.
 
 ## thresholds
 

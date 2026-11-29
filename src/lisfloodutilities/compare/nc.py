@@ -200,7 +200,8 @@ class NetCDFComparator(Comparator):
         different_values_size = array_ok[~array_ok].size
 
         if (not all_ok) and (different_values_size > 0):
-            max_diff = np.ma.amax(diff_values_no_nan)  # returns a scalar
+            # Values accepted by rtol can have large absolute differences.
+            max_diff = np.ma.amax(diff_values_no_nan[~array_ok])
             perc_wrong = different_values_size * 100 / vara_step.size
             if perc_wrong >= self.max_perc_diff or (perc_wrong >= self.max_perc_large_diff and max_diff > large_diff_th):
                 step_print = step if step is not None else '(no time)'

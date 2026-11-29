@@ -175,3 +175,24 @@ def test_relative_tolerance_counts_only_differences_outside_tolerance(tmp_path):
     comparator.compare_files(file_a, file_b, rtol=0.01)
     with pytest.raises(AssertionError, match="100.00%"):
         comparator.compare_files(file_a, file_b)
+
+
+@pytest.mark.parametrize("use_override", [False, True])
+@pytest.mark.parametrize("outlier", [0.5, 1.5])
+def test_large_difference_threshold_excludes_values_within_rtol(tmp_path, use_override, outlier):
+    file_a = write_map(tmp_path / "a.nc", [[1000.0, 0.0], [0.0, 0.0]])
+    file_b = write_map(tmp_path / "b.nc", [[1009.0, outlier], [0.0, 0.0]])
+    tolerances = {"atol": 0.1, "rtol": 0.01}
+    comparator = NetCDFComparator(
+        max_perc_diff=100.0, max_perc_large_diff=0.0,
+        **({"atol": 0.01, "rtol": 0.0} if use_override else tolerances),
+    )
+    overrides = tolerances if use_override else {}
+
+    # The difference of 9 is accepted by rtol and must not trigger the large-
+    # difference threshold of 1. Only the outlier is outside the tolerances.
+    if outlier < 1.0:
+        comparator.compare_files(file_a, file_b, **overrides)
+    else:
+        with pytest.raises(AssertionError, match="max diff: 1.500000"):
+            comparator.compare_files(file_a, file_b, **overrides)
