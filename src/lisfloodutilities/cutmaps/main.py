@@ -278,8 +278,9 @@ def _apply_variable_mask_xarray(
     """Apply a mask to an xarray DataArray variable, replacing masked values with fill_value.
 
     This function handles both 2D (raster) and 3D (time-series of rasters) data.
-    It preserves the variable's scale_factor and add_offset attributes when
-    computing the encoded fill value.
+    The dataset must be opened with decode_cf=False: data and fill values are
+    in their stored representation. Keep the raw fill value and packing
+    attributes unchanged so missing cells remain missing after decoding.
 
     Args:
         dataset: xarray Dataset containing the variable to mask.
@@ -303,9 +304,7 @@ def _apply_variable_mask_xarray(
         )
         return
 
-    # Retrieve scaling metadata (if any).
-    scale_factor = var.attrs.get("scale_factor")
-    add_offset = var.attrs.get("add_offset")
+    # Fill values belong to the same stored representation as the raw data.
     fill_value = var.attrs.get("_FillValue")
 
     # Handle missing_value as fallback for _FillValue
@@ -315,15 +314,6 @@ def _apply_variable_mask_xarray(
     # Default fill value handling
     if fill_value is None:
         fill_value = np.nan
-
-    # Apply scale/offset to the fill value so that NaNs are encoded correctly.
-    if (
-        fill_value is not None
-        and fill_value == fill_value  # NaN-safe check
-        and scale_factor is not None
-        and add_offset is not None
-    ):
-        fill_value = fill_value * scale_factor + add_offset
 
     # Load data once and apply mask in a single vectorised operation.
     data = var.values

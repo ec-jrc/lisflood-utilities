@@ -33,8 +33,7 @@ from .. import version, logger
 
 from earthkit.hydro import catchments
 
-# Performance: Reduced compression level from 4 to 1 for faster writes
-# Compression can be increased later if file size is a concern
+# Compress cropped data without changing its stored dtype or packing attributes.
 encoding_netcdf_vars = {'zlib': True, 'complevel': 4}
 
 # Default chunk size for time dimension processing (number of timesteps per chunk)
