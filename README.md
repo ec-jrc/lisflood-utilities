@@ -377,6 +377,23 @@ optional arguments:
                         threshold for large diffs percentage
 ```
 
+The Python API also accepts explicit tolerances for an individual pair of files:
+
+```python
+from lisfloodutilities.compare.nc import NetCDFComparator
+
+comparator = NetCDFComparator(atol=0.0001, rtol=0.001)
+comparator.compare_files("run_a/discharge.nc", "run_b/discharge.nc", atol=0.01, rtol=0.0)
+comparator.compare_files("run_a/temperature.nc", "run_b/temperature.nc")
+```
+
+Each omitted tolerance (or `None`) uses the comparator's default. An explicit
+zero is respected, and an override leaves later comparisons unchanged, including
+when a comparison raises an error. The large-difference threshold for that call
+uses ten times its overridden `atol`; percentage thresholds remain unchanged.
+With `array_equal=True`, comparisons remain exact and tolerances are ignored.
+Tolerances are supplied explicitly; no thresholds are inferred from file values.
+
 ## thresholds
 
 The thresholds tool computes the discharge return period thresholds using the method of L-moments.

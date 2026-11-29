@@ -103,7 +103,13 @@ class NetCDFComparator(Comparator):
             logger.warning('You set both for_testing=True and save_diff_files=True. '
                            'These options are not compatible and diff files will not be saved')
 
-    def compare_files(self, file_a, file_b, timestep=None):
+    def compare_files(self, file_a, file_b, timestep=None, *, atol=None, rtol=None):
+        """Compare two files, optionally overriding tolerances for this call.
+
+        ``None`` uses the comparator's corresponding default. Explicit zero
+        tolerances are supported. Overrides do not change subsequent calls or
+        affect exact comparisons when ``array_equal=True``.
+        """
         if timestep and isinstance(timestep, (datetime.datetime, cftime.DatetimeProlepticGregorian, cftime.real_datetime)):
             timestep = [timestep]
         if timestep and not isinstance(timestep, (datetime.datetime, cftime.DatetimeProlepticGregorian, cftime.real_datetime, Iterable)):
@@ -145,7 +151,7 @@ class NetCDFComparator(Comparator):
                         values_a = vara[step][:, :]
                         values_b = varb[step][:, :]
                         if not self.array_equal:
-                            self.compare_arrays(values_a, values_b, var_name, step, file_a, lats_a, lons_a, lats_b, lons_b, time=nca.variables['time'])
+                            self.compare_arrays(values_a, values_b, var_name, step, file_a, lats_a, lons_a, lats_b, lons_b, time=nca.variables['time'], atol=atol, rtol=rtol)
                         else:
                             self.compare_arrays_equal(values_a, values_b, var_name, step, file_a, lats_a, lons_a, lats_b, lons_b, time=nca.variables['time'])
                 else:
@@ -159,38 +165,42 @@ class NetCDFComparator(Comparator):
                         values_a = vara[ia][:, :]
                         values_b = varb[ib][:, :]
                         if not self.array_equal:
-                            self.compare_arrays(values_a, values_b, var_name, ia, file_a, lats_a, lons_a, lats_b, lons_b, time=nca.variables['time'])
+                            self.compare_arrays(values_a, values_b, var_name, ia, file_a, lats_a, lons_a, lats_b, lons_b, time=nca.variables['time'], atol=atol, rtol=rtol)
                         else:
                             self.compare_arrays_equal(values_a, values_b, var_name, ia, file_a, lats_a, lons_a, lats_b, lons_b, time=nca.variables['time'])
             else:
                 values_a = vara[:, :]
                 values_b = varb[:, :]
                 if not self.array_equal:
-                    self.compare_arrays(values_a, values_b, var_name, filepath=file_a, lats_a=lats_a, lons_a=lons_a, lats_b=lats_b, lons_b=lons_b)
+                    self.compare_arrays(values_a, values_b, var_name, filepath=file_a, lats_a=lats_a, lons_a=lons_a, lats_b=lats_b, lons_b=lons_b, atol=atol, rtol=rtol)
                 else:
                     self.compare_arrays_equal(values_a, values_b, var_name, filepath=file_a, lats_a=lats_a, lons_a=lons_a, lats_b=lats_b, lons_b=lons_b)
 
     def compare_arrays(self, vara_step, varb_step, varname=None, step=None, filepath=None,
-                       lats_a=None, lons_a=None, lats_b=None, lons_b=None, time=None):
+                       lats_a=None, lons_a=None, lats_b=None, lons_b=None, time=None, *, atol=None, rtol=None):
+
+        large_diff_th = self.large_diff_th if atol is None else atol * 10
+        atol = self.atol if atol is None else atol
+        rtol = self.rtol if rtol is None else rtol
 
         if self.maskarea is not None:
             vara_step, varb_step = self.cut_variables(lats_a, lats_b, lons_a, lons_b, vara_step, varb_step)
             diff_values = np.ma.abs(vara_step - varb_step)
             diff_values_no_nan = diff_values[~np.isnan(diff_values)]
-            same_values = np.ma.allclose(diff_values_no_nan, np.zeros(diff_values_no_nan.shape), atol=self.atol, rtol=self.rtol)
+            same_values = np.ma.allclose(diff_values_no_nan, np.zeros(diff_values_no_nan.shape), atol=atol, rtol=rtol)
         else:
             diff_values = np.abs(vara_step - varb_step)
             diff_values_no_nan = diff_values[~np.isnan(diff_values)]
-            same_values = np.allclose(diff_values_no_nan, np.zeros(diff_values_no_nan.shape), atol=self.atol, rtol=self.rtol)
+            same_values = np.allclose(diff_values_no_nan, np.zeros(diff_values_no_nan.shape), atol=atol, rtol=rtol)
 
         all_ok = vara_step.size == varb_step.size and same_values
-        array_ok = np.isclose(diff_values_no_nan, np.zeros(diff_values_no_nan.shape), atol=self.atol, rtol=self.rtol, equal_nan=True)
+        array_ok = np.isclose(diff_values_no_nan, np.zeros(diff_values_no_nan.shape), atol=atol, rtol=rtol, equal_nan=True)
         different_values_size = array_ok[~array_ok].size
 
         if (not all_ok) and (different_values_size > 0):
             max_diff = np.ma.amax(diff_values_no_nan)  # returns a scalar
             perc_wrong = different_values_size * 100 / vara_step.size
-            if perc_wrong >= self.max_perc_diff or (perc_wrong >= self.max_perc_large_diff and max_diff > self.large_diff_th):
+            if perc_wrong >= self.max_perc_diff or (perc_wrong >= self.max_perc_large_diff and max_diff > large_diff_th):
                 step_print = step if step is not None else '(no time)'
                 filepath = os.path.basename(filepath) if filepath else '<mem>'
                 varname = varname or '<unknown var>'
