@@ -186,15 +186,17 @@ class NetCDFComparator(Comparator):
         if self.maskarea is not None:
             vara_step, varb_step = self.cut_variables(lats_a, lats_b, lons_a, lons_b, vara_step, varb_step)
             diff_values = np.ma.abs(vara_step - varb_step)
-            diff_values_no_nan = diff_values[~np.isnan(diff_values)]
-            same_values = np.ma.allclose(diff_values_no_nan, np.zeros(diff_values_no_nan.shape), atol=atol, rtol=rtol)
+            valid_values = ~np.isnan(diff_values)
+            same_values = np.ma.allclose(vara_step[valid_values], varb_step[valid_values], atol=atol, rtol=rtol)
         else:
             diff_values = np.abs(vara_step - varb_step)
-            diff_values_no_nan = diff_values[~np.isnan(diff_values)]
-            same_values = np.allclose(diff_values_no_nan, np.zeros(diff_values_no_nan.shape), atol=atol, rtol=rtol)
+            valid_values = ~np.isnan(diff_values)
+            same_values = np.allclose(vara_step[valid_values], varb_step[valid_values], atol=atol, rtol=rtol)
 
+        diff_values_no_nan = diff_values[valid_values]
         all_ok = vara_step.size == varb_step.size and same_values
-        array_ok = np.isclose(diff_values_no_nan, np.zeros(diff_values_no_nan.shape), atol=atol, rtol=rtol, equal_nan=True)
+        # Compare the values themselves so rtol is relative to file B, not zero.
+        array_ok = np.isclose(vara_step[valid_values], varb_step[valid_values], atol=atol, rtol=rtol, equal_nan=True)
         different_values_size = array_ok[~array_ok].size
 
         if (not all_ok) and (different_values_size > 0):

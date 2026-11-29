@@ -394,6 +394,11 @@ uses ten times its overridden `atol`; percentage thresholds remain unchanged.
 With `array_equal=True`, comparisons remain exact and tolerances are ignored.
 Tolerances are supplied explicitly; no thresholds are inferred from file values.
 
+Relative tolerance uses the second file as its reference, following NumPy's
+`abs(a - b) <= atol + rtol * abs(b)` rule. Earlier versions compared differences
+against zero, so `rtol` had no effect. Set `rtol=0.0` for an absolute-tolerance-only
+comparison.
+
 ## thresholds
 
 The thresholds tool computes the discharge return period thresholds using the method of L-moments.
