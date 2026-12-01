@@ -21,6 +21,7 @@ See the Licence for the specific language governing permissions and limitations 
 
 import sys
 import os
+import signal
 import csv
 import copy
 from pathlib import Path
@@ -112,22 +113,28 @@ def run(config_filename: str, infolder: str, output_file: str, processing_dates_
     if output_netcdf:
         output_writer_netcdf = NetCDFWriter(conf, overwrite_output, quiet_mode)
         output_writer_netcdf.open(Path(output_file))
-    file_loader = KiwisLoader(conf, Path(infolder), dates_to_process, overwrite_output, use_existing_file, quiet_mode)
-    for filename, kiwis_timestamp_str in file_loader:
-        kiwis_timestamp = datetime.strptime(kiwis_timestamp_str, FileUtils.DATE_PATTERN_CONDENSED_SHORT)
-        file_timestamp = kiwis_timestamp + timedelta(days=netcdf_offset_file_date)
-        print_msg(f'Processing file: {filename}')
-        tiff_filepath = filename.with_suffix('.tiff')
-        if output_tiff and output_writer_tiff is not None:
-            output_writer_tiff.open(tiff_filepath)
-        grid_data = get_grid(grid_utils, filename, tiff_filepath, get_existing_tiff)
+    try:
+        file_loader = KiwisLoader(conf, Path(infolder), dates_to_process, overwrite_output, use_existing_file, quiet_mode)
+        for filename, kiwis_timestamp_str in file_loader:
+            kiwis_timestamp = datetime.strptime(kiwis_timestamp_str, FileUtils.DATE_PATTERN_CONDENSED_SHORT)
+            file_timestamp = kiwis_timestamp + timedelta(days=netcdf_offset_file_date)
+            print_msg(f'Processing file: {filename}')
+            tiff_filepath = filename.with_suffix('.tiff')
+            if output_tiff and output_writer_tiff is not None:
+                output_writer_tiff.open(tiff_filepath)
+            grid_data = get_grid(grid_utils, filename, tiff_filepath, get_existing_tiff)
+            if output_netcdf and output_writer_netcdf is not None:
+                output_writer_netcdf.write(grid_data, file_timestamp)
+            if output_tiff and output_writer_tiff is not None:
+                output_writer_tiff.write(grid_data, file_timestamp, print_stats=(not output_netcdf))
+                output_writer_tiff.close()
         if output_netcdf and output_writer_netcdf is not None:
-            output_writer_netcdf.write(grid_data, file_timestamp)
-        if output_tiff and output_writer_tiff is not None:
-            output_writer_tiff.write(grid_data, file_timestamp, print_stats=(not output_netcdf))
-            output_writer_tiff.close()
-    if output_netcdf and output_writer_netcdf is not None:
-        output_writer_netcdf.close()
+            output_writer_netcdf.close()
+    except BaseException:
+        # Failed or interrupted run: delete the partial local netCDF instead of copying it to the output
+        if output_writer_netcdf is not None:
+            output_writer_netcdf.discard()
+        raise
     print_msg('Finished writing files')
 
 
@@ -284,7 +291,13 @@ def main(argv):
         return 2
 
 
+def _exit_on_sigterm(signum, frame):
+    # Turns SIGTERM (e.g. kill or a job scheduler) into SystemExit so that the cleanup
+    # of the partial output files (finally blocks and atexit hooks) runs
+    sys.exit(128 + signum)
 def main_script():
+    if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+        signal.signal(signal.SIGTERM, _exit_on_sigterm)
     sys.exit(main(sys.argv[1:]))
 
 
