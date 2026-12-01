@@ -3,10 +3,17 @@ import numpy as np
 import pandas as pd
 import re
 from datetime import datetime as dt
+from functools import lru_cache
 from typing import List, Tuple, Optional
 from scipy.spatial import cKDTree
 from geopy.distance import geodesic
 import math
+
+
+@lru_cache(maxsize=None)
+def _parse_status_date(date_str: str) -> dt:
+    """Parse a status timestamp. Cached because the same dates repeat across many cells and files."""
+    return dt.strptime(date_str, "%Y-%m-%d %H:%M:%S")
 
 
 class KiwisFilter:
@@ -183,7 +190,7 @@ class KiwisFilter:
                 match = re.match(r"(\d\d\d\d-\d\d-\d\d \d\d:\d\d:\d\d): (.*)", crnt_string)
                 if match:
                     date_str, status = match.groups()
-                    datetime_list.append(dt.strptime(date_str, "%Y-%m-%d %H:%M:%S"))
+                    datetime_list.append(_parse_status_date(date_str))
                     status_list.append(status)
         if datetime_list:
             if to_eval_timestamp < datetime_list[0]:
