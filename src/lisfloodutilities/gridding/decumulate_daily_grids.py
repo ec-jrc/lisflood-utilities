@@ -22,6 +22,9 @@ See the Licence for the specific language governing permissions and limitations 
 import sys
 import os
 import csv
+import calendar
+import fnmatch
+from datetime import date
 from typing import List, Tuple
 from pathlib import Path
 from argparse import ArgumentParser, ArgumentTypeError
@@ -165,9 +168,56 @@ def get_timestamp_from_filename(conf: Config, filename: Path) -> datetime:
         file_timestamp = datetime.combine(file_timestamp.date(), new_time)
     return file_timestamp
 
-def get_24h_kiwis_paths(conf: Config, infolder: Path):
+def _date_folder_range(name: str, parent_range):
+    """
+    Returns the (first_date, last_date) covered by a recognized Date_Folder, or None.
+    parent_range is None for a top level folder (only a 4-digit year is recognized);
+    otherwise it is (kind, year, month) of the recognized parent ('year' or 'month').
+    """
+    if len(name) == 4 and name.isascii() and name.isdigit() and parent_range is None:
+        year = int(name)
+        if year < 1:
+            return None
+        return ('year', year, None), date(year, 1, 1), date(year, 12, 31)
+    if len(name) == 2 and name.isascii() and name.isdigit() and parent_range is not None:
+        kind, year, month = parent_range
+        value = int(name)
+        if kind == 'year' and 1 <= value <= 12:
+            first = date(year, value, 1)
+            last = date(year, value, calendar.monthrange(year, value)[1])
+            return ('month', year, value), first, last
+        if kind == 'month' and 1 <= value <= calendar.monthrange(year, month)[1]:
+            day = date(year, month, value)
+            return ('day', year, month), day, day
+    return None
+
+
+def get_24h_kiwis_paths(conf: Config, infolder: Path, start_date: datetime = None, end_date: datetime = None):
     kiwis_paths = []
-    for filename_kiwis in sorted(infolder.rglob(conf.input_wildcard)):
+    prune = start_date is not None and end_date is not None
+    if prune:
+        low = (start_date - timedelta(days=1)).date()
+        high = (end_date + timedelta(days=1)).date()
+    # Maps a visited directory to its Date_Folder info (kind, year, month) when recognized
+    date_info = {}
+    found = []
+    for dirpath, dirnames, filenames in os.walk(infolder):
+        parent_info = date_info.get(dirpath)
+        kept = []
+        for dirname in dirnames:
+            result = _date_folder_range(dirname, parent_info)
+            if result is not None:
+                info, first, last = result
+                if prune and (last < low or first > high):
+                    continue
+                if info[0] != 'day':
+                    date_info[os.path.join(dirpath, dirname)] = info
+            kept.append(dirname)
+        dirnames[:] = kept
+        for filename in filenames:
+            if fnmatch.fnmatchcase(filename, conf.input_wildcard):
+                found.append(Path(dirpath) / filename)
+    for filename_kiwis in sorted(found):
         kiwis_timestamp = get_timestamp_from_filename(conf, filename_kiwis)
         if processable_file(kiwis_timestamp, conf.start_date, conf.end_date):
             kiwis_paths.append((filename_kiwis, kiwis_timestamp))
@@ -290,8 +340,32 @@ def get_existing_file_path(parser: ArgumentParser, input_file_path: str) -> Path
         parser.error(f'Input file {file_path} does not exist or cannot be opened.')
     return file_path
 
-def get_6hourly_filepath(parser: ArgumentParser, conf: Config, kiwis_6h_folder_path: Path, kiwis_6h_timestamp: datetime) -> Path:
+def build_kiwis_name_index(folder: Path, wildcard: str) -> dict:
+    """Walks the folder once and maps each file name to the first path found (sorted order)."""
+    index = {}
+    for path in sorted(folder.rglob(wildcard)):
+        index.setdefault(path.name, path)
+    return index
+
+class LazyKiwisNameIndex:
+    """Name-to-path index built on the first lookup only."""
+    def __init__(self, folder: Path, wildcard: str):
+        self.folder = folder
+        self.wildcard = wildcard
+        self._index = None
+
+    def get(self, name: str):
+        if self._index is None:
+            self._index = build_kiwis_name_index(self.folder, self.wildcard)
+        return self._index.get(name)
+
+def get_6hourly_filepath(parser: ArgumentParser, conf: Config, kiwis_6h_folder_path: Path, kiwis_6h_timestamp: datetime,
+                         name_index=None) -> Path:
     kiwis_6h_filename = kiwis_6h_timestamp.strftime(conf.input_timestamp_pattern)
+    if name_index is not None:
+        found = name_index.get(kiwis_6h_filename)
+        if found is not None:
+            return found
     for filename_kiwis in sorted(kiwis_6h_folder_path.rglob(kiwis_6h_filename)):
         return filename_kiwis
     parser.error(f'Input file {kiwis_6h_filename} does not exist in folder {kiwis_6h_folder_path}.')
@@ -412,8 +486,9 @@ def main(argv):
 
         print_msg(f"Timesteps are beginning of the interval: {args.use_beginning_of_interval}")
 
-        kiwis_24h_paths = get_24h_kiwis_paths(conf_24h, Path(args.kiwis_24h_folder_path))
+        kiwis_24h_paths = get_24h_kiwis_paths(conf_24h, Path(args.kiwis_24h_folder_path), start_date, end_date)
         kiwis_6h_folder_path = Path(args.kiwis_6h_folder_path)
+        name_index = LazyKiwisNameIndex(kiwis_6h_folder_path, conf_6h.input_wildcard)
         
         # Defines the offset for the 6hourly data when the daily data is at
         # the beginning of the interval while the 6hourly files should be at the end of the interval
@@ -429,10 +504,10 @@ def main(argv):
             kiwis_6h_18pm_timestamp = kiwis_timestamp + timedelta(hours=beginning_of_interval_offset) - timedelta(hours=12)
             kiwis_6h_12pm_timestamp = kiwis_timestamp + timedelta(hours=beginning_of_interval_offset) - timedelta(hours=18)
 
-            kiwis_6h_06am_path = get_6hourly_filepath(parser, conf_6h, kiwis_6h_folder_path, kiwis_6h_06am_timestamp)
-            kiwis_6h_12am_path = get_6hourly_filepath(parser, conf_6h, kiwis_6h_folder_path, kiwis_6h_12am_timestamp)
-            kiwis_6h_18pm_path = get_6hourly_filepath(parser, conf_6h, kiwis_6h_folder_path, kiwis_6h_18pm_timestamp)
-            kiwis_6h_12pm_path = get_6hourly_filepath(parser, conf_6h, kiwis_6h_folder_path, kiwis_6h_12pm_timestamp)
+            kiwis_6h_06am_path = get_6hourly_filepath(parser, conf_6h, kiwis_6h_folder_path, kiwis_6h_06am_timestamp, name_index)
+            kiwis_6h_12am_path = get_6hourly_filepath(parser, conf_6h, kiwis_6h_folder_path, kiwis_6h_12am_timestamp, name_index)
+            kiwis_6h_18pm_path = get_6hourly_filepath(parser, conf_6h, kiwis_6h_folder_path, kiwis_6h_18pm_timestamp, name_index)
+            kiwis_6h_12pm_path = get_6hourly_filepath(parser, conf_6h, kiwis_6h_folder_path, kiwis_6h_12pm_timestamp, name_index)
 
             print_msg(f"6hourly {args.variable_code_6h} kiwis file 06:00:  {kiwis_6h_06am_path}")
             print_msg(f"6hourly {args.variable_code_6h} kiwis file 00:00:  {kiwis_6h_12am_path}")
