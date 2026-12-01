@@ -17,6 +17,8 @@ See the Licence for the specific language governing permissions and limitations 
 import sys
 import os
 import csv
+import calendar
+import fnmatch
 import pickle
 from pathlib import Path
 from argparse import ArgumentTypeError
@@ -26,7 +28,7 @@ import numpy.ma as ma
 import pandas as pd
 import rasterio # type: ignore
 from decimal import Decimal, getcontext
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional
 from collections import OrderedDict
 from scipy.spatial import cKDTree # type: ignore
@@ -100,6 +102,64 @@ class Dem(Printable):
         self.lat_max = reader.lat_max
         self.lon_max = reader.lon_max
         self.count_nan = np.count_nonzero(np.isnan(self.values))
+
+
+def _date_folder_range(name: str, parent_range):
+    """
+    Returns the (first_date, last_date) covered by a recognized Date_Folder, or None.
+    parent_range is None for a top level folder (only a 4-digit year is recognized);
+    otherwise it is (kind, year, month) of the recognized parent ('year' or 'month').
+    """
+    if len(name) == 4 and name.isascii() and name.isdigit() and parent_range is None:
+        year = int(name)
+        if year < 1:
+            return None
+        return ('year', year, None), date(year, 1, 1), date(year, 12, 31)
+    if len(name) == 2 and name.isascii() and name.isdigit() and parent_range is not None:
+        kind, year, month = parent_range
+        value = int(name)
+        if kind == 'year' and 1 <= value <= 12:
+            first = date(year, value, 1)
+            last = date(year, value, calendar.monthrange(year, value)[1])
+            return ('month', year, value), first, last
+        if kind == 'month' and 1 <= value <= calendar.monthrange(year, month)[1]:
+            day = date(year, month, value)
+            return ('day', year, month), day, day
+    return None
+
+
+def find_files_pruned(infolder: Path, wildcard: str, start_date: Optional[datetime] = None,
+                      end_date: Optional[datetime] = None, margin_days: int = 1) -> list:
+    """
+    Walks infolder and returns the (unsorted) paths of the files matching the wildcard.
+    When start_date and end_date are given, recognized YYYY / MM / DD folders lying completely outside
+    [start_date - margin_days, end_date + margin_days] are not descended. Any other folder is descended.
+    The caller must sort the result and apply its own date filter.
+    """
+    prune = start_date is not None and end_date is not None
+    if prune:
+        low = (start_date - timedelta(days=margin_days)).date()
+        high = (end_date + timedelta(days=margin_days)).date()
+    # Maps a visited directory to its Date_Folder info (kind, year, month) when recognized
+    date_info = {}
+    found = []
+    for dirpath, dirnames, filenames in os.walk(infolder):
+        parent_info = date_info.get(dirpath)
+        kept = []
+        for dirname in dirnames:
+            result = _date_folder_range(dirname, parent_info)
+            if result is not None:
+                info, first, last = result
+                if prune and (last < low or first > high):
+                    continue
+                if info[0] != 'day':
+                    date_info[os.path.join(dirpath, dirname)] = info
+            kept.append(dirname)
+        dirnames[:] = kept
+        for filename in filenames:
+            if fnmatch.fnmatchcase(filename, wildcard):
+                found.append(Path(dirpath) / filename)
+    return found
 
 
 class FileUtils(Printable):
@@ -703,7 +763,10 @@ class KiwisLoader(Printable):
 
     def __load_kiwis_paths(self):
         netcdf_offset_file_date = int(self.conf.get_config_field('VAR_TIME','OFFSET_FILE_DATE'))
-        for filename_kiwis in sorted(self.infolder.rglob(self.inwildcard)):
+        # Date folders (YYYY/MM/DD) outside the processing range (plus the file date offset) are not walked
+        margin_days = 1 + abs(netcdf_offset_file_date)
+        for filename_kiwis in sorted(find_files_pruned(self.infolder, self.inwildcard, self.conf.start_date,
+                                                       self.conf.end_date, margin_days)):
             kiwis_timestamp = self.__get_timestamp_from_filename(filename_kiwis)
             file_timestamp = kiwis_timestamp + timedelta(days=netcdf_offset_file_date)
             if self.__processable_file(file_timestamp, self.conf.start_date, self.conf.end_date):

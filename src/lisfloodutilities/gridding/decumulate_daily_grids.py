@@ -35,7 +35,7 @@ import pandas as pd
 from collections import OrderedDict
 from scipy.spatial import cKDTree
 import importlib
-from lisfloodutilities.gridding.lib.utils import Config, FileUtils
+from lisfloodutilities.gridding.lib.utils import Config, FileUtils, find_files_pruned, _date_folder_range
 from lisfloodutilities.gridding.lib.filters import KiwisFilter, DowgradedDailyTo6HourlyObservationsKiwisFilter
 
 # Disable the SettingWithCopyWarning
@@ -168,55 +168,9 @@ def get_timestamp_from_filename(conf: Config, filename: Path) -> datetime:
         file_timestamp = datetime.combine(file_timestamp.date(), new_time)
     return file_timestamp
 
-def _date_folder_range(name: str, parent_range):
-    """
-    Returns the (first_date, last_date) covered by a recognized Date_Folder, or None.
-    parent_range is None for a top level folder (only a 4-digit year is recognized);
-    otherwise it is (kind, year, month) of the recognized parent ('year' or 'month').
-    """
-    if len(name) == 4 and name.isascii() and name.isdigit() and parent_range is None:
-        year = int(name)
-        if year < 1:
-            return None
-        return ('year', year, None), date(year, 1, 1), date(year, 12, 31)
-    if len(name) == 2 and name.isascii() and name.isdigit() and parent_range is not None:
-        kind, year, month = parent_range
-        value = int(name)
-        if kind == 'year' and 1 <= value <= 12:
-            first = date(year, value, 1)
-            last = date(year, value, calendar.monthrange(year, value)[1])
-            return ('month', year, value), first, last
-        if kind == 'month' and 1 <= value <= calendar.monthrange(year, month)[1]:
-            day = date(year, month, value)
-            return ('day', year, month), day, day
-    return None
-
-
 def get_24h_kiwis_paths(conf: Config, infolder: Path, start_date: datetime = None, end_date: datetime = None):
     kiwis_paths = []
-    prune = start_date is not None and end_date is not None
-    if prune:
-        low = (start_date - timedelta(days=1)).date()
-        high = (end_date + timedelta(days=1)).date()
-    # Maps a visited directory to its Date_Folder info (kind, year, month) when recognized
-    date_info = {}
-    found = []
-    for dirpath, dirnames, filenames in os.walk(infolder):
-        parent_info = date_info.get(dirpath)
-        kept = []
-        for dirname in dirnames:
-            result = _date_folder_range(dirname, parent_info)
-            if result is not None:
-                info, first, last = result
-                if prune and (last < low or first > high):
-                    continue
-                if info[0] != 'day':
-                    date_info[os.path.join(dirpath, dirname)] = info
-            kept.append(dirname)
-        dirnames[:] = kept
-        for filename in filenames:
-            if fnmatch.fnmatchcase(filename, conf.input_wildcard):
-                found.append(Path(dirpath) / filename)
+    found = find_files_pruned(infolder, conf.input_wildcard, start_date, end_date, margin_days=1)
     for filename_kiwis in sorted(found):
         kiwis_timestamp = get_timestamp_from_filename(conf, filename_kiwis)
         if processable_file(kiwis_timestamp, conf.start_date, conf.end_date):
