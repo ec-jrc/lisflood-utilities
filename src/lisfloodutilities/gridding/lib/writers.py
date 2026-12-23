@@ -14,7 +14,12 @@ See the Licence for the specific language governing permissions and limitations 
 
 """
 
+import atexit
 import os
+import sys
+import shutil
+import tempfile
+import uuid
 import time as timex
 import warnings
 import numpy as np
@@ -28,6 +33,71 @@ from netCDF4._netCDF4 import Variable as NetCDF4Variable
 from osgeo import osr, gdal
 from lisfloodutilities.gridding.lib.utils import Printable, FileUtils, Config
 from lisfloodutilities import version
+
+
+
+# Cache of the random write support per filesystem device (st_dev)
+_RANDOM_WRITE_SUPPORT = {}
+
+# Local staging folders still in use. Removed on normal close, and by the atexit hook
+# when the run ends early (exception, Ctrl+C or SIGTERM converted to SystemExit).
+_STAGING_DIRS = set()
+
+
+def make_staging_dir(prefix: str) -> str:
+    staging_dir = tempfile.mkdtemp(prefix=prefix)
+    _STAGING_DIRS.add(staging_dir)
+    return staging_dir
+
+
+def remove_staging_dir(staging_dir: Optional[str]):
+    if staging_dir is None:
+        return
+    shutil.rmtree(staging_dir, ignore_errors=True)
+    _STAGING_DIRS.discard(staging_dir)
+
+
+def cleanup_staging_dirs():
+    """Deletes the partial files of all the staging folders that were not closed."""
+    for staging_dir in list(_STAGING_DIRS):
+        remove_staging_dir(staging_dir)
+
+
+atexit.register(cleanup_staging_dirs)
+
+
+def supports_random_write(folder: Path) -> bool:
+    """
+    Checks if files in folder can be reopened for update (r+). Some network mounts,
+    e.g. gvfs (smb-share via gvfsd-fuse), only support writing a file in one session and
+    fail with 'Operation not supported', which breaks GDAL (GeoTIFF) and netCDF/HDF5 writes.
+    The result is cached per filesystem device.
+    """
+    folder = Path(folder)
+    try:
+        key = os.stat(folder).st_dev
+    except OSError:
+        # Folder not accessible, let the writer raise its own error
+        return True
+    if key in _RANDOM_WRITE_SUPPORT:
+        return _RANDOM_WRITE_SUPPORT[key]
+    probe = folder.joinpath(f'.lisflood_write_probe_{os.getpid()}_{uuid.uuid4().hex}')
+    supported = True
+    try:
+        with open(probe, 'wb') as f:
+            f.write(b'\0' * 16)
+        with open(probe, 'r+b') as f:
+            f.seek(8)
+            f.write(b'\1')
+    except OSError:
+        supported = False
+    finally:
+        try:
+            os.remove(probe)
+        except OSError:
+            pass
+    _RANDOM_WRITE_SUPPORT[key] = supported
+    return supported
 
 
 class OutputWriter(Printable):
@@ -129,17 +199,38 @@ class NetCDFWriter(OutputWriter):
         # Write index not set yet
         self.write_idx = -1
         self.is_new_file = False
+        # Local staging copy, used when the output folder does not support random writes
+        self.staging_dir = None
+        self.target_filepath = None
 
     def open(self, out_filename: Path):
         super().open(out_filename)
         if self.filepath is not None and not os.path.isfile(self.filepath):
-            self.nf = Dataset(self.filepath, 'w', format=self.NETCDF_DATASET_FORMAT)
+            self.nf = Dataset(self.__get_working_filepath(copy_existing=False), 'w', format=self.NETCDF_DATASET_FORMAT)
             self.__setup_netcdf_metadata()
             self.is_new_file = True
         elif self.filepath is not None and self.overwrite_file:
-            self.nf = Dataset(self.filepath, 'r+', clobber=True, format=self.NETCDF_DATASET_FORMAT)
+            self.nf = Dataset(self.__get_working_filepath(copy_existing=True), 'r+', clobber=True, format=self.NETCDF_DATASET_FORMAT)
         else:
             raise ArgumentTypeError(f'File {self.filepath} already exists. Use --force flag to append.')
+
+    def __get_working_filepath(self, copy_existing: bool) -> Path:
+        """
+        Returns the path where the netCDF is written. If the output folder does not support random writes
+        (e.g. gvfs mount) the file is written into a local temporary folder and copied to the output on close.
+        """
+        target = Path(self.filepath)
+        if supports_random_write(target.parent):
+            return target
+        self.staging_dir = make_staging_dir('lisflood_netcdf_')
+        self.target_filepath = target
+        working = Path(self.staging_dir, target.name)
+        if copy_existing:
+            self.print_msg(f'Output folder does not support random writes, copying {target} to {working}')
+            shutil.copyfile(target, working)
+        else:
+            self.print_msg(f'Output folder does not support random writes, writing to {working} and copying on close')
+        return working
 
     def setup_grid(self, grid: np.ndarray, print_stats: bool = True) -> np.ndarray:
         values = self.setNaN(copy.deepcopy(grid))
@@ -189,6 +280,38 @@ class NetCDFWriter(OutputWriter):
         if self.nf is not None:
             self.nf.close()
         self.nf = None
+        if self.staging_dir is not None:
+            working = Path(self.staging_dir, self.target_filepath.name)
+            staging_dir, target = self.staging_dir, self.target_filepath
+            self.staging_dir = None
+            self.target_filepath = None
+            try:
+                self.print_msg(f'Copying {working} to {target}')
+                shutil.copyfile(working, target)
+            except BaseException:
+                # The local file is complete, keep it so the run is not lost
+                _STAGING_DIRS.discard(staging_dir)
+                sys.stderr.write(f'Could not copy {working} to {target}. The complete file was kept in {working}\n')
+                raise
+            remove_staging_dir(staging_dir)
+
+    def discard(self):
+        """
+        Closes the dataset after a failed run. A local staging copy is deleted without being copied
+        to the output, so the output keeps its state from before the run.
+        """
+        try:
+            if self.nf is not None:
+                self.nf.close()
+        except Exception:
+            pass
+        self.nf = None
+        self.filepath = None
+        if self.staging_dir is not None:
+            self.print_msg(f'Run failed, deleting the partial file {Path(self.staging_dir, self.target_filepath.name)}')
+            remove_staging_dir(self.staging_dir)
+            self.staging_dir = None
+            self.target_filepath = None
 
     def __set_property(
         self,
@@ -391,21 +514,34 @@ class GDALWriter(OutputWriter):
         if self.overwrite_file or (self.filepath is not None and not self.filepath.is_file()):
             self.print_msg(f'Generating file: {self.filepath}')
             size_lats, size_lons = grid.shape
-            ds = self.driver_gtiff.Create(str(self.filepath), size_lons, size_lats, 1, gdal.GDT_Int16, options=['COMPRESS=LZW'])
-            # Upper Left x, East-West px resolution, rotation, Upper Left y, rotation, North-South px resolution
-            ds.SetGeoTransform( [self.conf.COORDINATE_MIN_X, self.conf.CELL_SIZE_X, 0, self.conf.COORDINATE_MAX_Y, 0, self.conf.CELL_SIZE_Y ] )
-            # Set CRS
-            srs = osr.SpatialReference()
-            srs.SetWellKnownGeogCS("WGS84")
-            ds.SetProjection( srs.ExportToWkt() )
-            # Write the band
-            ds.GetRasterBand(1).SetNoDataValue(self.conf.VALUE_NAN)
-            ds.GetRasterBand(1).SetScale(self.conf.scale_factor)
-            ds.GetRasterBand(1).SetOffset(self.conf.add_offset)
-            ds = self.setup_dataset_metadata(ds)
-            ds.GetRasterBand(1).WriteArray(grid.astype(np.int16))
-            ds.FlushCache()
-            ds = None
+            # Some network mounts (e.g. gvfs) do not support the random writes GDAL needs.
+            # In that case the file is created in a local temporary folder and copied in one sequential write.
+            staging_dir = None
+            working_filepath = Path(self.filepath)
+            if not supports_random_write(working_filepath.parent):
+                staging_dir = make_staging_dir('lisflood_tiff_')
+                working_filepath = Path(staging_dir, working_filepath.name)
+            try:
+                ds = self.driver_gtiff.Create(str(working_filepath), size_lons, size_lats, 1, gdal.GDT_Int16, options=['COMPRESS=LZW'])
+                # Upper Left x, East-West px resolution, rotation, Upper Left y, rotation, North-South px resolution
+                ds.SetGeoTransform( [self.conf.COORDINATE_MIN_X, self.conf.CELL_SIZE_X, 0, self.conf.COORDINATE_MAX_Y, 0, self.conf.CELL_SIZE_Y ] )
+                # Set CRS
+                srs = osr.SpatialReference()
+                srs.SetWellKnownGeogCS("WGS84")
+                ds.SetProjection( srs.ExportToWkt() )
+                # Write the band
+                ds.GetRasterBand(1).SetNoDataValue(self.conf.VALUE_NAN)
+                ds.GetRasterBand(1).SetScale(self.conf.scale_factor)
+                ds.GetRasterBand(1).SetOffset(self.conf.add_offset)
+                ds = self.setup_dataset_metadata(ds)
+                ds.GetRasterBand(1).WriteArray(grid.astype(np.int16))
+                ds.FlushCache()
+                ds = None
+                if staging_dir is not None:
+                    shutil.copyfile(working_filepath, self.filepath)
+            finally:
+                # Deletes the local file, also when the creation or the copy fails
+                remove_staging_dir(staging_dir)
             self.print_msg(f'Wrote file: {self.filepath}')
         else:
             self.print_msg(f'File already exists: {self.filepath}')
